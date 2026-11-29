@@ -266,6 +266,16 @@ jobs:
           "candidate_origin=$candidateOrigin" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "release_package_version=$releasePackageVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Validate the candidate native client proof
+        shell: pwsh
+        env:
+          CANDIDATE_DIR: ${{ steps.stage.outputs.candidate_dir }}
+          DASHGO_VERSION: ${{ inputs.dashgo_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools/test_native_kiosk.py
+          python tools/validate_studio_native_client_proof.py --root . --candidate $env:CANDIDATE_DIR --expected-version $env:DASHGO_VERSION.Trim()
+
       - name: Install and verify official Inno Setup 7 x64
         id: inno
         shell: pwsh

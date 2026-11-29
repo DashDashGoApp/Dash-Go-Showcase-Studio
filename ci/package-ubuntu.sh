@@ -28,6 +28,7 @@ python3 "$source/ci/stage-package.py" \
   --work "$work" \
   --go "$(command -v go)" \
   --node node \
+  --cargo "${CARGO:-cargo}" \
   --targets windows,linux \
   --performance safe
 
@@ -46,6 +47,8 @@ from pathlib import Path
 NATIVE_SHOWCASE_CONTRACT = "dashgo-showcase/v1"
 
 source = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(source))
+from tools import native_kiosk  # noqa: E402 - Studio source is the script's own root
 summary_path = Path(sys.argv[2]).resolve()
 output = Path(sys.argv[3]).resolve()
 origin_argument = sys.argv[4].strip()
@@ -134,6 +137,59 @@ if showcase_runtime_mode == "native-contract":
 else:
     if native_runtime_plan is not None:
         raise SystemExit("legacy staging summary must not carry nativeRuntimePlan evidence")
+
+native_client = summary.get("nativeClient")
+native_proof = None
+if native_client is not None:
+    if not isinstance(native_client, dict):
+        raise SystemExit("staging summary nativeClient evidence is malformed")
+    source_evidence = native_client.get("source")
+    binary_evidence = native_client.get("binary")
+    runtime_data = native_client.get("runtimeData")
+    proof_row = native_client.get("proof")
+    if not all(isinstance(row, dict) for row in (source_evidence, binary_evidence, runtime_data, proof_row)):
+        raise SystemExit("staging summary nativeClient evidence is incomplete")
+    proof_path = summary_path.parent / "native-client-proof.json"
+    if not proof_path.is_file():
+        raise SystemExit("native client proof document is missing from the staging transaction")
+    proof_sha256 = required_sha256(proof_row.get("sha256"), "native client proof SHA-256")
+    if sha256(proof_path) != proof_sha256:
+        raise SystemExit("native client proof document does not match the staging summary digest")
+    try:
+        proof_payload = json.loads(proof_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"native client proof document is unreadable: {exc}") from exc
+    proof_defects = native_kiosk.validate_proof(proof_payload, dashgo_version=dashgo_version)
+    if proof_defects:
+        raise SystemExit("native client proof failed validation: " + "; ".join(proof_defects))
+    if required_sha256(binary_evidence.get("sha256"), "native client binary SHA-256") != proof_payload["client"]["binarySha256"]:
+        raise SystemExit("native client proof does not describe the staged kiosk binary")
+    if runtime_data.get("sha256") != proof_payload["client"]["runtimeData"].get("sha256"):
+        raise SystemExit("native client proof does not describe the staged kiosk-data tree")
+    shutil.copy2(proof_path, output / "native-client-proof.json")
+    native_proof = {
+        "binaryName": binary_evidence["binaryName"],
+        "binarySha256": binary_evidence["sha256"],
+        "elf": binary_evidence["elf"],
+        "rustToolchain": source_evidence["rustToolchain"],
+        "cargoTarget": source_evidence["cargoTarget"],
+        "runtimeData": runtime_data,
+        "proof": {
+            "path": "native-client-proof.json",
+            "sha256": proof_sha256,
+            "result": proof_payload["result"],
+            "headlessFrames": proof_payload["headless"]["frames"],
+            "sceneItems": proof_payload["headless"]["sceneItems"],
+            "connectedFrames": (proof_payload.get("scenario") or {}).get("frames", 0),
+            "dataProbeSources": ((proof_payload.get("scenario") or {}).get("dataProbe") or {}).get("sourceCount", 0),
+        },
+    }
+
+if native_kiosk.native_client_required(dashgo_version) and native_proof is None:
+    raise SystemExit(
+        "Dash-Go 2.0.0 and later candidates must carry a proven native client; "
+        "the staging summary has no nativeClient evidence"
+    )
 
 if origin_argument:
     origin_path = Path(origin_argument).resolve()
@@ -283,6 +339,7 @@ provenance = {
     "dashGoSourceSha256": dashgo_hash,
     "showcaseRuntimeMode": showcase_runtime_mode,
     "nativeRuntimePlan": native_runtime_plan,
+    "nativeClient": native_proof,
     "dashGoRelease": origin.get("dashGoRelease"),
     "artifacts": {
         linux_output.name: sha256(linux_output),
@@ -291,6 +348,8 @@ provenance = {
 }
 if draft_prepublication:
     provenance["schema"] = 3
+if native_proof is not None:
+    provenance["nativeClientContract"] = "dashgo-kiosk-native-client/v1"
 if native_beta:
     if not isinstance(native_runtime_plan, dict):
         raise SystemExit("beta native candidate lacks resolved nativeRuntimePlan evidence")

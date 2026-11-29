@@ -26,6 +26,8 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from tools import native_kiosk
+from tools.native_kiosk import NativeKioskError
 from tools.showcase_runtime_contract import (
     RuntimeContractMatrixError,
     load_runtime_contract_matrix,
@@ -118,6 +120,7 @@ class Context:
     work: Path
     go: str
     node: str
+    cargo: str
     targets: tuple[str, ...]
     trace: bool
     manifest: dict
@@ -128,6 +131,8 @@ class Context:
     plan: PerformancePlan
     showcase_runtime_mode: str = "unknown"
     native_runtime_plan: dict | None = None
+    native_client_policy: dict | None = None
+    native_client: dict | None = None
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     timings: list[dict[str, int | str]] = dataclasses.field(default_factory=list)
 
@@ -386,6 +391,14 @@ def validate_manifest(ctx: Context) -> None:
         raise BuildFailure("", "Manifest", "this Builder requires Go 1.26.5")
     if str(ctx.manifest.get("dashGoSourceArchive")) != f"engine/Dash-Go_{ctx.dashgo_version}_source.tar.gz":
         raise BuildFailure("", "Manifest", "Dash-Go archive path must match the pinned dashGoVersion")
+    try:
+        ctx.native_client_policy = native_kiosk.load_policy(ctx.manifest)
+    except NativeKioskError as exc:
+        # Pre-2.0.0 baselines predate the native kiosk; anything else must carry
+        # the build policy because the native-client proof is mandatory for it.
+        if native_kiosk.native_client_required(ctx.dashgo_version):
+            raise BuildFailure("", "Native client", str(exc)) from exc
+        ctx.native_client_policy = None
 
 
 def source_privacy_sanity(ctx: Context) -> None:
@@ -439,6 +452,78 @@ def verify_native_showcase_runtime_contract(app: Path, contract: dict, matrix: d
     )
     for relative in required:
         need_file(app / relative, f"native Showcase contract source {relative}", phase_name)
+
+
+def select_native_client(ctx: Context, app: Path) -> None:
+    """Bind the candidate's dashgo-kiosk client, or fail closed for a 2.0.0 handoff.
+
+    Pre-2.0.0 baselines have no crate and keep the browser-only contract. A
+    candidate that carries the crate is always proven: Studio may not report a
+    native-client-capable Dash-Go release it never ran.
+    """
+    required = native_kiosk.native_client_required(ctx.dashgo_version)
+    if not native_kiosk.crate_present(app):
+        if required:
+            raise BuildFailure(
+                "Native client",
+                "Native client",
+                f"Dash-Go {ctx.dashgo_version} must ship the dashgo-kiosk crate at app/kiosk; the source handoff has none",
+            )
+        print(f"Native client: not applicable to Dash-Go {ctx.dashgo_version} (no app/kiosk crate)")
+        return
+    if "linux" not in ctx.targets:
+        raise BuildFailure(
+            "Native client",
+            "Native client",
+            "the native client proof runs the Linux client; a Windows-only stage cannot exercise dashgo-kiosk",
+        )
+    if ctx.native_client_policy is None:
+        raise BuildFailure(
+            "Native client",
+            "Native client",
+            "the candidate carries app/kiosk but studio.manifest.json declares no nativeClient policy",
+        )
+    # Build output never ships: drop it before the tree is measured, copied, or
+    # packaged (a stale cargo target can be tens of gigabytes).
+    shutil.rmtree(app / "kiosk" / "target", ignore_errors=True)
+    try:
+        source = native_kiosk.verify_staged_client(app, ctx.native_client_policy)
+    except NativeKioskError as exc:
+        raise BuildFailure("Native client", "Native client", str(exc)) from exc
+    ctx.native_client = {"source": source, "binary": None, "runtimeData": None, "proof": None}
+    print(
+        "Native client: dashgo-kiosk "
+        f"{source['rustToolchain']} -> {ctx.native_client_policy['cargoTarget']}; "
+        f"{len(source['styleTables'])} paint tables"
+    )
+
+
+def build_native_client(ctx: Context, app: Path) -> Path:
+    """Build the static musl kiosk for the packaged Linux lane."""
+    if ctx.native_client is None or ctx.native_client_policy is None:
+        raise BuildFailure("Native client build", "Native client", "native client was not selected from the staged source")
+    target_dir = ctx.work / "cargo-target"
+    binary = native_kiosk.build_client(
+        app,
+        ctx.native_client_policy,
+        cargo=ctx.cargo,
+        target_dir=target_dir,
+        log_path=ctx.logs / "dashgo-kiosk-build.log",
+        env=planned_env(ctx, cross=True),
+    )
+    output = ctx.work / "binaries" / "linux" / str(ctx.native_client_policy["binaryName"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, output)
+    output.chmod(0o755)
+    if sha256(binary) != sha256(output):
+        raise BuildFailure("Native client build", "Integrity", "the kiosk binary changed while it was exported to the build tree")
+    try:
+        identity = native_kiosk.verify_binary_identity(output, ctx.native_client_policy)
+    except NativeKioskError as exc:
+        raise BuildFailure("Native client build", "Native client", str(exc)) from exc
+    ctx.native_client["binary"] = identity
+    print(f"Native client binary: {output.name} sha256={identity['sha256'][:16]}... ({identity['elf']['sizeBytes']} bytes)")
+    return output
 
 
 def verify_showcase_overlay_formatting(ctx: Context, app: Path) -> None:
@@ -815,6 +900,34 @@ def package_linux(ctx: Context, staged_app: Path, host: Path, engine: Path) -> P
         target_server = runtime_app / "bin/dash-go-showcase-server"
         target_server.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(engine, target_server)
+        kiosk_binary = None
+        if ctx.native_client is not None and ctx.native_client_policy is not None:
+            policy = ctx.native_client_policy
+            try:
+                ctx.native_client["runtimeData"] = native_kiosk.stage_runtime_data(
+                    staged_app, runtime_app / str(policy["runtimeDataPath"])
+                )
+            except NativeKioskError as exc:
+                raise BuildFailure("Linux package", "Native client", str(exc)) from exc
+            # Only the compiled client and its paint tables ship; the crate stays
+            # in the staging tree where it was verified.
+            shutil.rmtree(runtime_app / "kiosk", ignore_errors=True)
+            kiosk_binary = runtime_app / "bin" / str(policy["binaryName"])
+            kiosk_binary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ctx.work / "binaries" / "linux" / str(policy["binaryName"]), kiosk_binary)
+            kiosk_binary.chmod(0o755)
+            selector = runtime_app / "bin" / "dashgo-kiosk"
+            selector.write_text(
+                "#!/bin/sh\n"
+                "# dashgo-kiosk selector for this package's Linux architecture.\n"
+                "exec \"$(cd \"$(dirname \"$0\")\" && pwd)\""
+                f"/{policy['binaryName']} \"$@\"\n",
+                encoding="utf-8",
+            )
+            selector.chmod(0o755)
+            check_payload_tree(runtime_app, "Linux runtime package")
+            if sha256(kiosk_binary) != str(ctx.native_client["binary"]["sha256"]):
+                raise BuildFailure("Linux package", "Native client", "the packaged kiosk binary is not the binary that was verified")
         shutil.copy2(host, app_root / "dash-go-showcase-studio")
         for name in ("NOTICE.md", "LICENSE", "DASH-GO-THIRD-PARTY-NOTICES.md"):
             shutil.copy2(ctx.source / name, app_root / name)
@@ -842,6 +955,9 @@ def package_linux(ctx: Context, staged_app: Path, host: Path, engine: Path) -> P
         control.parent.mkdir(parents=True, exist_ok=True)
         control.write_text("Package: dash-go-showcase-studio\n" f"Version: {ctx.release_package_version}\n" "Section: misc\nPriority: optional\nArchitecture: amd64\n" "Maintainer: DashDashGoApp <opensource@dash-go.invalid>\n" "Description: Dash-Go Showcase Studio\n A local, disposable Dash-Go product showcase with generic fixtures.\n", encoding="utf-8")
         executable = {Path("usr/lib/dash-go-showcase-studio/dash-go-showcase-studio"), Path("usr/lib/dash-go-showcase-studio/runtime/app/bin/dash-go-showcase-server"), Path("usr/bin/dash-go-showcase-studio"), Path("usr/bin/dash-go-showcase-studio-uninstall")}
+        if kiosk_binary is not None:
+            executable.add(Path("usr/lib/dash-go-showcase-studio") / kiosk_binary.relative_to(root))
+            executable.add(Path("usr/lib/dash-go-showcase-studio/runtime/app/bin/dashgo-kiosk"))
         normalize_deb_tree_permissions(root, executable)
         if stat.S_IMODE((root / "DEBIAN").stat().st_mode) != 0o755:
             raise BuildFailure("Build Linux deb", "Package permissions", "DEBIAN control directory must be 0755")
@@ -854,6 +970,14 @@ def package_linux(ctx: Context, staged_app: Path, host: Path, engine: Path) -> P
         for icon in ("usr/share/icons/hicolor/48x48/apps/dash-go-showcase-studio.png", "usr/share/icons/hicolor/scalable/apps/dash-go-showcase-studio.svg"):
             if icon not in contents:
                 raise BuildFailure("Build Linux deb", "Package contents", f"Linux package omitted required Studio icon: {icon}")
+        if kiosk_binary is not None and ctx.native_client_policy is not None:
+            for relative in (
+                f"usr/lib/dash-go-showcase-studio/runtime/app/bin/{ctx.native_client_policy['binaryName']}",
+                "usr/lib/dash-go-showcase-studio/runtime/app/bin/dashgo-kiosk",
+                "usr/lib/dash-go-showcase-studio/runtime/app/kiosk-data/visual/styles_1024x600.json",
+            ):
+                if relative not in contents:
+                    raise BuildFailure("Build Linux deb", "Package contents", f"Linux package omitted the native client payload: {relative}")
         output = ctx.work / "artifacts" / deb.name
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(deb, output)
@@ -900,6 +1024,117 @@ def linux_package_smoke(ctx: Context, deb: Path) -> None:
             raise BuildFailure("Linux package full-removal smoke", "State cleanup", f"Linux package state purge left private state behind: {state}")
 
 
+def prove_native_client(ctx: Context, app: Path, engine: Path) -> dict:
+    """Run the packaged native client headlessly and against the staged Showcase server.
+
+    Two tiers, both with no DISPLAY: the client paints from its packaged paint
+    tables and native boot splash, and it reads the live scenario through its own
+    data client while the Stage-prepared Showcase server is up. A defect in
+    either tier fails the candidate — Studio does not report a native-client
+    Dash-Go release it never exercised.
+    """
+    assert ctx.native_client is not None and ctx.native_client_policy is not None
+    policy = ctx.native_client_policy
+    phase_name = "Native client proof"
+    data_root = ctx.work / "smoke" / "runtime-state" / "scenario" / "data"
+    manifest = data_root / "showcase-manifest.json"
+    if not manifest.is_file():
+        raise BuildFailure(phase_name, "Native client", "the Stage runtime self-test did not leave a seeded scenario manifest to prove against")
+    matrix = load_runtime_contract_matrix(SOURCE_ROOT)
+
+    root = ctx.work / "native-client-proof"
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        runtime_data = native_kiosk.stage_runtime_data(app, root / str(policy["runtimeDataPath"]))
+    except NativeKioskError as exc:
+        raise BuildFailure(phase_name, "Native client", str(exc)) from exc
+    ctx.native_client["runtimeData"] = runtime_data
+
+    binary = root / str(policy["binaryName"])
+    shutil.copy2(ctx.work / "binaries" / "linux" / str(policy["binaryName"]), binary)
+    binary.chmod(0o755)
+    fixtures = root / str(policy["runtimeDataPath"]) / "visual"
+
+    try:
+        headless = native_kiosk.run_headless_shots(
+            binary, policy, fixtures=fixtures, out_dir=root / "frames"
+        )
+        status_page = native_kiosk.run_status_page(binary, policy, root / "splash.png")
+    except NativeKioskError as exc:
+        raise BuildFailure(phase_name, "Native client", str(exc)) from exc
+
+    port = native_kiosk.choose_loopback_port()
+    base_url = f"http://127.0.0.1:{port}"
+    log_path = ctx.logs / "native-client-server.log"
+    env = {**planned_env(ctx), "DASH_CONTROL_PORT": str(port), **native_kiosk.scenario_environment(matrix, data_root)}
+    scenario = None
+    status = None
+    with log_path.open("w", encoding="utf-8") as log:
+        server = subprocess.Popen([str(engine)], cwd=app, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            status = native_kiosk.wait_for_readiness(base_url, matrix)
+            defects = native_kiosk.scenario_defects(status, matrix)
+            if defects:
+                raise BuildFailure(phase_name, "Native client", "the Showcase server did not report native readiness: " + "; ".join(defects))
+            scenario = native_kiosk.prove_scenario(
+                binary,
+                policy,
+                base_url=base_url,
+                port=port,
+                matrix=matrix,
+                fixtures=fixtures,
+                out_dir=root / "connected",
+            )
+        except NativeKioskError as exc:
+            raise BuildFailure(phase_name, "Native client", str(exc)) from exc
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=30)
+
+    client = {**ctx.native_client["binary"], "runtimeData": runtime_data}
+    proof = native_kiosk.build_proof(
+        dashgo_version=ctx.dashgo_version,
+        client=client,
+        headless=headless,
+        status_page=status_page,
+        scenario=scenario,
+        policy=policy,
+    )
+    proof["showcaseStatus"] = {
+        "profile": (status or {}).get("profile"),
+        "cacheRebuilt": bool(((status or {}).get("cache") or {}).get("rebuilt")),
+        "problems": (status or {}).get("problems"),
+    }
+    defects = native_kiosk.validate_proof(proof, dashgo_version=ctx.dashgo_version)
+    if defects:
+        raise BuildFailure(phase_name, "Native client", "native client proof is incomplete: " + "; ".join(defects))
+    if proof["result"] != "PASS":
+        raise BuildFailure(phase_name, "Native client", "native client proof failed: " + "; ".join(proof["defects"][:4]))
+    native_kiosk.write_proof(ctx.work / "native-client-proof.json", proof)
+    ctx.native_client["proof"] = {
+        "path": "native-client-proof.json",
+        "sha256": sha256(ctx.work / "native-client-proof.json"),
+        "result": proof["result"],
+        "headlessFrames": proof["headless"]["frames"],
+        "sceneItems": proof["headless"]["sceneItems"],
+        "connectedFrames": (scenario or {}).get("frames", 0),
+        "dataProbeSources": ((scenario or {}).get("dataProbe") or {}).get("sourceCount", 0),
+    }
+    print(
+        "Native client proof: PASS "
+        f"(headless frames={proof['headless']['frames']} items={proof['headless']['sceneItems']} "
+        f"connected frames={(scenario or {}).get('frames', 0)} "
+        f"sources={((scenario or {}).get('dataProbe') or {}).get('sourceCount', 0)})"
+    )
+    return proof
+
+
 def write_failure(ctx: Context, failure: BuildFailure | Exception) -> None:
     phase_name = failure.phase if isinstance(failure, BuildFailure) else "Unhandled builder error"
     kind = failure.kind if isinstance(failure, BuildFailure) else "Unhandled exception"
@@ -929,6 +1164,7 @@ def main() -> int:
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--go", required=True)
     parser.add_argument("--node", default="node")
+    parser.add_argument("--cargo", default="cargo", help="Rust cargo used to build the candidate's native kiosk client.")
     parser.add_argument("--targets", default="windows", type=parse_targets)
     parser.add_argument("--performance", choices=("auto", "safe", "desktop", "max"), default="auto")
     parser.add_argument("--trace", action="store_true")
@@ -942,7 +1178,7 @@ def main() -> int:
     except Exception as exc:
         raise SystemExit(f"BUILD INVOCATION ERROR: cannot read {source / 'studio.manifest.json'}: {exc}")
     plan = resolve_plan(args.performance)
-    ctx = Context(source=source, kit=kit, work=work, go=args.go, node=args.node, targets=args.targets, trace=args.trace, manifest=manifest, events_path=work / "events.jsonl", logs=work / "logs", started=time.monotonic(), build_id=work.name, plan=plan)
+    ctx = Context(source=source, kit=kit, work=work, go=args.go, node=args.node, cargo=args.cargo, targets=args.targets, trace=args.trace, manifest=manifest, events_path=work / "events.jsonl", logs=work / "logs", started=time.monotonic(), build_id=work.name, plan=plan)
     ctx.logs.mkdir(parents=True, exist_ok=True)
     write_json(work / "performance.json", plan.as_json())
     write_json(work / "run.json", {"schema": 1, "buildID": ctx.build_id, "startedAt": now_utc(), "source": str(source), "kit": str(kit), "targets": list(ctx.targets), "performance": plan.as_json(), "status": "running"})
@@ -961,6 +1197,15 @@ def main() -> int:
             run(ctx, "Node verification", [ctx.node, "--version"], cwd=source, timeout=120)
             if "linux" in ctx.targets:
                 run(ctx, "dpkg-deb verification", ["dpkg-deb", "--version"], cwd=source, timeout=120)
+            if native_kiosk.native_client_required(ctx.dashgo_version):
+                if ctx.native_client_policy is None:
+                    raise BuildFailure("", "Native client", "native client build policy did not pass manifest validation")
+                try:
+                    rust = native_kiosk.rust_toolchain_report(ctx.cargo)
+                    native_kiosk.assert_pinned_toolchain(rust, ctx.native_client_policy)
+                except NativeKioskError as exc:
+                    raise BuildFailure("", "Native client toolchain", str(exc)) from exc
+                print("   Native client toolchain: " + "; ".join(f"{name}: {line}" for name, line in sorted(rust.items())))
         with phase(ctx, 3, "Extract and select the pinned Dash-Go Showcase runtime"):
             archive = source / str(ctx.manifest["dashGoSourceArchive"])
             if sha256(archive) != str(ctx.manifest["dashGoSourceSha256"]):
@@ -1025,6 +1270,7 @@ def main() -> int:
                     timeout=120,
                 )
                 verify_showcase_overlay_formatting(ctx, app)
+            select_native_client(ctx, app)
         with phase(ctx, 4, "Generate and validate browser assets"):
             asset_generator = [
                 sys.executable,
@@ -1077,6 +1323,8 @@ def main() -> int:
             linux_entry = built_map.get("linux")
             linux_engine = linux_entry["engine"] if linux_entry else None
             linux_host = linux_entry["host"] if linux_entry else None
+            if ctx.native_client is not None:
+                build_native_client(ctx, app)
             if linux_engine:
                 run(
                     ctx,
@@ -1116,8 +1364,12 @@ def main() -> int:
                 shutil.copy2(linux_host, root / "dash-go-showcase-studio")
                 (root / "dash-go-showcase-studio").chmod(0o755)
                 run(ctx, "Showcase runtime self-test", [str(root / "dash-go-showcase-studio"), "--action", "self-test", "--scenario", str(ctx.manifest["defaultScenario"]), "--state-root", str(work / "smoke/runtime-state")], cwd=root, timeout=180)
+            if ctx.native_client is not None:
+                if not linux_engine:
+                    raise BuildFailure("Native client proof", "Native client", "the native client proof requires the Linux Showcase server binary")
+                prove_native_client(ctx, app, linux_engine)
         write_json(work / "timing.json", {"schema": 1, "performance": plan.as_json(), "phases": ctx.timings, "totalDurationMs": round((time.monotonic() - ctx.started) * 1000)})
-        summary = {"schema": 1, "result": "PASS", "buildID": ctx.build_id, "studioVersion": ctx.version, "releasePackageVersion": ctx.release_package_version, "dashGoVersion": ctx.dashgo_version, "showcaseRuntimeMode": ctx.showcase_runtime_mode, "nativeRuntimePlan": ctx.native_runtime_plan, "targets": list(ctx.targets), "windowsStage": str(windows_stage) if windows_stage else "", "linuxDeb": str(linux_deb) if linux_deb else "", "events": str(ctx.events_path), "work": str(ctx.work), "performance": plan.as_json(), "timing": str(work / "timing.json"), "finishedAt": now_utc()}
+        summary = {"schema": 1, "result": "PASS", "buildID": ctx.build_id, "studioVersion": ctx.version, "releasePackageVersion": ctx.release_package_version, "dashGoVersion": ctx.dashgo_version, "showcaseRuntimeMode": ctx.showcase_runtime_mode, "nativeRuntimePlan": ctx.native_runtime_plan, "nativeClient": ctx.native_client, "targets": list(ctx.targets), "windowsStage": str(windows_stage) if windows_stage else "", "linuxDeb": str(linux_deb) if linux_deb else "", "events": str(ctx.events_path), "work": str(ctx.work), "performance": plan.as_json(), "timing": str(work / "timing.json"), "finishedAt": now_utc()}
         write_json(work / "summary.json", summary)
         run_state = json.loads((work / "run.json").read_text(encoding="utf-8"))
         run_state.update({"status": "passed", "finishedAt": now_utc()})

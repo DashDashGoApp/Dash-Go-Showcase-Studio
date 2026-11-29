@@ -12,6 +12,11 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import native_kiosk  # noqa: E402 - Studio source is this script's own root
+
 class CheckError(RuntimeError):
     pass
 
@@ -96,6 +101,117 @@ def assert_stage_packager_syntax_and_r7_phase(root: Path) -> None:
     ):
         if token not in text:
             raise CheckError(f"ci/stage-package.py Showcase runtime selection is missing: {token}")
+
+def assert_native_client_contract(root: Path, manifest: dict) -> None:
+    """Pin the Dash-Go 2.0.0 native client: policy, build path, proof, and lane wiring."""
+    try:
+        policy = native_kiosk.load_policy(manifest)
+    except native_kiosk.NativeKioskError as exc:
+        raise CheckError(f"studio.manifest.json native client policy is invalid: {exc}") from exc
+    if policy["cargoTarget"] != "x86_64-unknown-linux-musl" or policy["binaryName"] != "dashgo-kiosk-linux-amd64":
+        raise CheckError("the packaged native client must be the static x86_64 musl dashgo-kiosk client")
+    if policy["runtimeDataPath"] != "kiosk-data":
+        raise CheckError("the packaged native client must read its paint tables from kiosk-data")
+    if policy["proof"]["mode"] != "offscreen-shots":
+        raise CheckError("the native client proof must run the kiosk's headless offscreen mode")
+
+    for relative in (
+        "tools/native_kiosk.py",
+        "tools/test_native_kiosk.py",
+        "tools/validate_studio_native_client_proof.py",
+    ):
+        if not (root / relative).is_file():
+            raise CheckError(f"missing Studio native client source: {relative}")
+
+    native_module = (root / "tools/native_kiosk.py").read_text(encoding="utf-8")
+    for token in (
+        "NATIVE_CLIENT_MINIMUM_VERSION = (2, 0, 0)",
+        "def verify_staged_client",
+        "def stage_runtime_data",
+        "def build_client",
+        "def run_headless_shots",
+        "def run_status_page",
+        "def prove_scenario",
+        "def build_proof",
+        "def validate_proof",
+        "PROOF_PURPOSE",
+        "DASHGO_KIOSK_FIXTURES",
+    ):
+        if token not in native_module:
+            raise CheckError(f"Studio native client contract is missing: {token}")
+    for retired in ("xvfb-run", "DISPLAY=:", "--scene-name splash\" --present"):
+        if retired in native_module:
+            raise CheckError(f"Studio native client proof must not need a display server: {retired}")
+
+    stage_packager = (root / "ci/stage-package.py").read_text(encoding="utf-8")
+    for token in (
+        "select_native_client",
+        "build_native_client",
+        "prove_native_client",
+        "native-client-proof.json",
+        "native_kiosk.native_client_required",
+        "stage_runtime_data",
+        '"nativeClient": ctx.native_client',
+        "--cargo",
+    ):
+        if token not in stage_packager:
+            raise CheckError(f"Stage native client path is missing: {token}")
+    for retired in ("webkit2gtk", "xdotool", "xvfb-run"):
+        if retired in stage_packager:
+            raise CheckError(f"Stage native client path must not depend on a display server: {retired}")
+
+    packaging = (root / "ci/package-ubuntu.sh").read_text(encoding="utf-8")
+    for token in (
+        "native-client-proof.json",
+        "nativeClientContract",
+        "dashgo-kiosk-native-client/v1",
+        "native_kiosk.native_client_required",
+        "--cargo",
+    ):
+        if token not in packaging:
+            raise CheckError(f"candidate packaging is missing native client evidence: {token}")
+
+    windows_validator = (root / "tools/validate_studio_native_client_proof.py").read_text(encoding="utf-8")
+    for token in ("native_client_required", "runtimeData", "headless", "sourceCount"):
+        if token not in windows_validator:
+            raise CheckError(f"Windows native client proof validation is missing: {token}")
+
+    for workflow in (
+        ".github/workflows/studio-stage-candidate.yml",
+        ".github/workflows/studio-prepublish-candidate.yml",
+    ):
+        workflow_text = (root / workflow).read_text(encoding="utf-8")
+        for token in (
+            "Set up the pinned Rust toolchain for the native client",
+            "rustup toolchain install 1.100.0",
+            "x86_64-unknown-linux-musl",
+            "python3 tools/test_native_kiosk.py",
+        ):
+            if token not in workflow_text:
+                raise CheckError(f"{workflow} does not prepare or test the native client lane: {token}")
+    for workflow in (
+        ".github/workflows/studio-windows-package-candidate.yml",
+        ".github/workflows/studio-windows-prepublish-package-candidate.yml",
+    ):
+        workflow_text = (root / workflow).read_text(encoding="utf-8")
+        for token in (
+            "Validate the candidate native client proof",
+            "tools/validate_studio_native_client_proof.py",
+        ):
+            if token not in workflow_text:
+                raise CheckError(f"{workflow} does not verify the candidate's native client proof: {token}")
+
+    intake = (root / "PREPUBLICATION_CANDIDATE_INTAKE.md").read_text(encoding="utf-8")
+    for token in ("dashgo-kiosk", "native client", "native-client-proof.json", "kiosk-data"):
+        if token not in intake:
+            raise CheckError(f"prepublication intake does not describe the native client proof: {token}")
+    contract = (root / "SHOWCASE_STUDIO_2.0_CONTRACT.md").read_text(encoding="utf-8")
+    for token in ("dashgo-kiosk", "Native client", "kiosk-data", "headless"):
+        if token not in contract:
+            raise CheckError(f"Studio contract does not describe the native client: {token}")
+    if not (root / "docs/STUDIO_2.0.0_AUDIT.md").is_file():
+        raise CheckError("missing Studio 2.0.0 native client audit: docs/STUDIO_2.0.0_AUDIT.md")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -451,6 +567,7 @@ def main() -> int:
         if retired in bridge:
             raise CheckError("Showcase compatibility bridge retains a broad or brittle retired selection path")
 
+    assert_native_client_contract(root, manifest)
     linux_uninstall = (root / "packaging/linux/dash-go-showcase-studio-uninstall").read_text(encoding="utf-8")
     for token in ("--purge-state", "--purge", "--action purge", "apt-get purge", "id -u", "sudo"):
         if token not in linux_uninstall:

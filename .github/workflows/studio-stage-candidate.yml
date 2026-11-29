@@ -73,6 +73,17 @@ jobs:
           check-latest: false
           cache: false
 
+      - name: Set up the pinned Rust toolchain for the native client
+        shell: bash
+        run: |
+          set -euo pipefail
+          # app/kiosk pins Rust 1.100.0 and five musl targets, so the native client
+          # is installed exactly as the crate declares it.
+          rustup toolchain install 1.100.0 --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-unknown-linux-musl,arm-unknown-linux-musleabihf,armv7-unknown-linux-musleabihf,i686-unknown-linux-musl,x86_64-unknown-linux-musl
+          cargo --version
+
       - name: Show tool versions
         shell: bash
         run: |
@@ -80,6 +91,7 @@ jobs:
           python3 --version
           node --version
           go version
+          cargo --version
           dpkg-deb --version | head -n 1
 
       - name: Validate release-bridge contract
@@ -92,6 +104,7 @@ jobs:
           python3 tools/test_generate_dashgo_assets.py --go "$(go env GOROOT)/bin/go"
           python3 tools/test_install_showcase_native_extensions.py --gofmt "$(go env GOROOT)/bin/gofmt"
           python3 tools/test_stage_package_native_contract.py
+          python3 tools/test_native_kiosk.py
           python3 tools/validate_studio_native_contract_beta.py --root .
           python3 tools/test_prepare_dashgo_release_beta.py
 

@@ -1083,7 +1083,6 @@ def prove_native_client(ctx: Context, app: Path, engine: Path) -> dict:
                 policy,
                 base_url=base_url,
                 port=port,
-                matrix=matrix,
                 fixtures=fixtures,
                 out_dir=root / "connected",
             )

@@ -614,7 +614,6 @@ def prove_scenario(
     *,
     base_url: str,
     port: int,
-    matrix: dict,
     fixtures: Path,
     out_dir: Path,
     timeout: int = 180,

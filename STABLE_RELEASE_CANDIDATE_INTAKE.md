@@ -45,3 +45,11 @@ schema-2 provenance and validates the stable-release proof before packaging.
 
 This bridge produces candidate artifacts only. Human acceptance and any future
 Studio release/tag promotion remain separate deliberate steps.
+
+## Native client evidence
+
+A stable candidate at or above Dash-Go `2.0.0` must carry the native client proof
+described in `PREPUBLICATION_CANDIDATE_INTAKE.md`: the Linux stage lane builds
+`dashgo-kiosk`, packages its `kiosk-data` paint tables, and records
+`native-client-proof.json` plus a `nativeClient` provenance block. The Windows
+package workflow accepts only a Stage run whose provenance carries that evidence.

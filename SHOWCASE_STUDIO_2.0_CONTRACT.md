@@ -123,3 +123,34 @@ older sources that do not expose the standalone runtime-assets implementation.
 A source-owned implementation that fails to compile, generate, or verify is a
 blocking compatibility failure; Studio never silently falls back to its legacy
 generator after selecting the source-owned path.
+
+## Native client contract (Dash-Go 2.0.0)
+
+Dash-Go 2.0.0 adds a second client: `dashgo-kiosk`, a Rust X11 kiosk that is
+packaged as `dashgo-kiosk-linux-<arch>` and needs `kiosk-data/` paint tables to
+paint anything. Studio keeps its browser session, and additionally treats the
+native client as a candidate obligation (plan rule S1):
+
+- **Selection.** Any candidate whose staged source carries `app/kiosk` is proven;
+  any candidate at or above `2.0.0` must carry it, and otherwise Stage fails
+  closed. Pre-2.0.0 baselines stay browser-only and are labelled as such.
+- **Build.** `studio.manifest.json > nativeClient` pins the crate path, Rust
+  toolchain, static musl target, packaged binary name, and `kiosk-data` path.
+  Stage builds with `--locked` and writes only the compiled client plus its paint
+  tables and theme fixtures into the package; the crate's `target/` never ships.
+- **Proof.** The client is exercised with no display server through its own
+  commands: `shots` over the packaged paint tables, `--scene-name splash --png`
+  for the launcher's boot page, then `shots --port` and `data-probe --port`
+  against the staged Showcase server. The proof document
+  (`native-client-proof.json`) records the binary SHA-256, ELF identity, the
+  `kiosk-data` digest, and the frames, scene items, and dashboard sources
+  observed. A missing frame, an empty scene, an unpainted (dynamic-loader) binary,
+  or a server that is not natively ready fails the candidate.
+- **Windows.** `dashgo-kiosk` is an X11 Linux client, so the Windows payload does
+  not carry it and the installer lane never runs it. That lane validates the
+  proof's identity and evidence instead, and rejects a `2.0.0` candidate with no
+  native client.
+
+The headless modes are Dash-Go's, not Studio's: `dashgo-kiosk shots` runs the real
+frame loop and scene builder with no `$DISPLAY`, so a proof failure is a client
+failure. See `docs/STUDIO_2.0.0_AUDIT.md`.

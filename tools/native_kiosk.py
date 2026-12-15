@@ -135,6 +135,22 @@ def crate_present(app: Path) -> bool:
 # --------------------------------------------------------------------------- #
 # Staged source verification
 # --------------------------------------------------------------------------- #
+_STYLE_TABLE_NAME = re.compile(r"^styles_(\d+x\d+)(?:_[A-Za-z0-9]+)?\.json$")
+
+
+def style_table_size(table: Path) -> str:
+    """Return the WxH size a styles_<W>x<H>[_variant].json paint table belongs to.
+
+    Dash-Go ships variant tables such as styles_1920x1080_lite.json as test/capture
+    fixtures; they share the base size's theme slots (slots_1920x1080.json). Only
+    the base table has its own slots file.
+    """
+    match = _STYLE_TABLE_NAME.match(table.name)
+    if match is None:
+        raise NativeKioskError(f"unrecognized paint table name: {table.name}")
+    return match.group(1)
+
+
 def _cargo_value(text: str, key: str) -> str:
     match = re.search(rf"^{re.escape(key)}\s*=\s*\"([^\"]*)\"", text, re.MULTILINE)
     return match.group(1) if match else ""
@@ -180,7 +196,7 @@ def verify_staged_client(app: Path, policy: dict) -> dict:
     if not (themes / "basic_palette.json").is_file():
         raise NativeKioskError("app/kiosk/fixtures/themes/basic_palette.json (theme fixtures) is missing")
     for table in styles:
-        size = table.stem.split("_", 1)[1]
+        size = style_table_size(table)
         if not (themes / f"slots_{size}.json").is_file():
             raise NativeKioskError(f"app/kiosk/fixtures/themes/slots_{size}.json is missing for {table.name}")
 
@@ -229,8 +245,12 @@ def stage_runtime_data(app: Path, destination: Path) -> dict:
         raise NativeKioskError("app/kiosk/fixtures/themes/basic_palette.json is missing")
     shutil.copy2(palette, theme_target / palette.name)
     kept_themes.append(palette.name)
-    for size_table in styles:
-        size = size_table.stem.split("_", 1)[1]
+    sizes: list[str] = []
+    for table in styles:
+        size = style_table_size(table)
+        if size not in sizes:
+            sizes.append(size)
+    for size in sizes:
         slots = theme_source / f"slots_{size}.json"
         if not slots.is_file():
             raise NativeKioskError(f"app/kiosk/fixtures/themes/slots_{size}.json is missing")

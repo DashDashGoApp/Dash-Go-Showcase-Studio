@@ -274,6 +274,27 @@ def test_staged_source_verification() -> None:
         expect_error(lambda: native_kiosk.verify_staged_client(app, POLICY), "paint table without theme slots", "slots_1024x600.json")
 
 
+def test_suffixed_style_table_shares_base_theme_slots() -> None:
+    with tempfile.TemporaryDirectory(prefix="studio-native-kiosk-lite-") as raw:
+        app = Path(raw) / "app"
+        write_crate(app)
+        (app / "kiosk/fixtures/visual/styles_1920x1080_lite.json").write_text("{}\n", encoding="utf-8")
+        evidence = native_kiosk.verify_staged_client(app, POLICY)
+        assert evidence["styleTables"] == [
+            "styles_1024x600.json",
+            "styles_1920x1080.json",
+            "styles_1920x1080_lite.json",
+        ]
+        target = Path(raw) / "payload" / "kiosk-data"
+        staged = native_kiosk.stage_runtime_data(app, target)
+        assert staged["fileCount"] == 6, staged
+        assert sorted(p.name for p in (target / "themes").iterdir()) == [
+            "basic_palette.json",
+            "slots_1024x600.json",
+            "slots_1920x1080.json",
+        ], "the lite table shares slots_1920x1080.json and must not duplicate it"
+
+
 def test_runtime_data_staging() -> None:
     with tempfile.TemporaryDirectory(prefix="studio-native-kiosk-data-") as raw:
         app = Path(raw) / "app"

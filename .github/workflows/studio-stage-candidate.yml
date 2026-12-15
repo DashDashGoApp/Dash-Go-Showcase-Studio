@@ -82,6 +82,11 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal \
             --component rustfmt,clippy \
             --target aarch64-unknown-linux-musl,arm-unknown-linux-musleabihf,armv7-unknown-linux-musleabihf,i686-unknown-linux-musl,x86_64-unknown-linux-musl
+          # Installing a toolchain does not make it the default: the runner's
+          # preinstalled stable cargo stays on PATH and fails the
+          # "cargo is X; the candidate pins Rust 1.100.0" gate.
+          rustup default 1.100.0
+          rustup show active-toolchain
           cargo --version
 
       - name: Show tool versions

@@ -91,7 +91,7 @@
       {
         "source": "calendars/school.blue.ics",
         "mode": "writable",
-        "expectedEventMarker": "SUMMARY:Summer learning camp",
+        "expectedEventMarker": "SUMMARY:Family-teacher conference",
         "minimumWritebackCandidates": 1
       },
       {
@@ -167,7 +167,7 @@
       },
       {
         "path": "/calendars/school.blue.ics",
-        "contains": "SUMMARY:Summer learning camp",
+        "contains": "SUMMARY:Family-teacher conference",
         "parseJSON": false,
         "classification": "studio-owned"
       },

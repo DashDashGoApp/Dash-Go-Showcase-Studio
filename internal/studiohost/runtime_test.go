@@ -111,7 +111,7 @@ func showcaseClientVisibleResponses() map[string]string {
 			{"url":"calendars/maintenance.ics"}
 		]`,
 		"/calendars/family.green.ics": "BEGIN:VCALENDAR\r\nSUMMARY:Family meal plan\r\nEND:VCALENDAR\r\n",
-		"/calendars/school.blue.ics":  "BEGIN:VCALENDAR\r\nSUMMARY:Summer learning camp\r\nEND:VCALENDAR\r\n",
+		"/calendars/school.blue.ics":  "BEGIN:VCALENDAR\r\nSUMMARY:Family-teacher conference\r\nEND:VCALENDAR\r\n",
 		"/calendars/home.amber.ics":   "BEGIN:VCALENDAR\r\nSUMMARY:Grocery pickup\r\nEND:VCALENDAR\r\n",
 		"/calendars/plans.violet.ics": "BEGIN:VCALENDAR\r\nSUMMARY:Saturday farmers market\r\nEND:VCALENDAR\r\n",
 		"/calendars/chore-wheel.ics":  "BEGIN:VCALENDAR\r\nSUMMARY:Kitchen reset —\r\nEND:VCALENDAR\r\n",
